@@ -96,8 +96,6 @@ def resolve_short_url(url: str, timeout: int = 15) -> str:
         with http_request(url, timeout=timeout, method="GET") as response:
             return response.geturl()
     except urllib.error.HTTPError as exc:
-        # A redirect response may still expose Location even when the final
-        # page returns an error.
         location = exc.headers.get("Location") if exc.headers else None
         if location:
             return urllib.parse.urljoin(url, location)
@@ -273,11 +271,16 @@ def extract_play_sources(detail: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def city_map_path() -> Path:
+    """Return the writable local city-code cache used by this skill."""
+    return Path(__file__).resolve().parent.parent / "assets" / "city_codes.json"
+
+
 def load_city_map(path: Path | None = None) -> dict[str, str]:
     """Load optional city mapping. Missing or invalid files are non-fatal."""
     candidates = [
         path,
-        Path(__file__).resolve().parent.parent / "assets" / "city_codes.json",
+        city_map_path(),
         Path(__file__).resolve().parent.parent / "city_codes.example.json",
     ]
     for candidate in candidates:
@@ -289,6 +292,155 @@ def load_city_map(path: Path | None = None) -> dict[str, str]:
             except (json.JSONDecodeError, OSError):
                 continue
     return {}
+
+
+def save_city_map(city_map: dict[str, str], path: Path | None = None) -> bool:
+    """Persist newly verified codes. A read-only install must not fail parsing."""
+    target = path or city_map_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(city_map, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return True
+    except OSError:
+        return False
+
+
+def verify_city_code_online(code: str, timeout: int = 12) -> dict[str, Any]:
+    """Verify a six-digit administrative code from an official public source."""
+    if not CITY_CODE_PATTERN.match(code):
+        return {"ok": False, "code": code, "error": "invalid administrative code"}
+
+    province_code = code[:2]
+    province_names = {
+        "11": "北京市", "12": "天津市", "13": "河北省", "14": "山西省",
+        "15": "内蒙古自治区", "21": "辽宁省", "22": "吉林省", "23": "黑龙江省",
+        "31": "上海市", "32": "江苏省", "33": "浙江省", "34": "安徽省",
+        "35": "福建省", "36": "江西省", "37": "山东省", "41": "河南省",
+        "42": "湖北省", "43": "湖南省", "44": "广东省", "45": "广西壮族自治区",
+        "46": "海南省", "50": "重庆市", "51": "四川省", "52": "贵州省",
+        "53": "云南省", "54": "西藏自治区", "61": "陕西省", "62": "甘肃省",
+        "63": "青海省", "64": "宁夏回族自治区", "65": "新疆维吾尔自治区",
+    }
+    province = province_names.get(province_code)
+    if not province:
+        return {"ok": False, "code": code, "error": "unknown province prefix"}
+
+    year = datetime.now(BEIJING_TZ).year
+    annual_url = f"https://www.mca.gov.cn/mzsj/xzqh/{year}/{year}1201.html"
+    raw = ""
+    try:
+        raw = http_get(annual_url, timeout=timeout)
+    except Exception:
+        for fallback_year in range(year - 1, 2019, -1):
+            fallback_url = (
+                f"https://www.mca.gov.cn/mzsj/xzqh/{fallback_year}/"
+                f"{fallback_year}1201.html"
+            )
+            try:
+                raw = http_get(fallback_url, timeout=timeout)
+                annual_url = fallback_url
+                break
+            except Exception:
+                continue
+
+    if not raw or code not in raw:
+        query = urllib.parse.urlencode({
+            "shengji": f"{province}（{province_code}）",
+            "diji": "-1",
+            "xianji": "-1",
+        }, encoding="gb18030")
+        query_url = "http://xzqh.mca.gov.cn/defaultQuery?" + query
+        try:
+            raw = urllib.request.urlopen(
+                urllib.request.Request(query_url, headers={"User-Agent": USER_AGENT}),
+                timeout=timeout,
+            ).read().decode("gb18030", errors="replace")
+            annual_url = query_url
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "code": code, "error": f"{type(exc).__name__}: {exc}"}
+
+    row_pattern = re.compile(r"<tr[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
+    cell_pattern = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
+    for row_html in row_pattern.findall(raw):
+        if code not in row_html:
+            continue
+        cells = []
+        for cell in cell_pattern.findall(row_html):
+            text = re.sub(r"<[^>]+>", "", cell)
+            text = re.sub(r"\s+", "", text)
+            cells.append(text)
+        code_index = next((i for i, value in enumerate(cells) if value == code), None)
+        if code_index is None:
+            continue
+        candidates = []
+        if code_index > 0:
+            candidates.append(cells[code_index - 1])
+        if code_index + 1 < len(cells):
+            candidates.append(cells[code_index + 1])
+        name = next(
+            (value for value in candidates
+             if value and re.search(r"(省|市|自治区|特别行政区|盟|州|地区)$", value)),
+            None,
+        )
+        if not name:
+            continue
+        return {
+            "ok": True,
+            "code": code,
+            "city_name": name,
+            "province_name": province,
+            "source": "民政部县以上行政区划代码",
+            "source_url": annual_url,
+            "verified_at": datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    return {"ok": False, "code": code, "error": "official page did not return an exact matching row"}
+
+
+def resolve_city_name(
+    code: str | None,
+    city_map: dict[str, str],
+    *,
+    online_lookup: bool = True,
+    persist: bool = True,
+) -> tuple[str | None, dict[str, Any]]:
+    """Resolve a code through local cache, official lookup, then explicit failure."""
+    if not code:
+        return None, {"status": "missing_code", "online_lookup": online_lookup}
+
+    local_name = city_map.get(code)
+    if local_name:
+        return local_name, {
+            "status": "local_map",
+            "source": "local city_codes.json",
+            "online_lookup": online_lookup,
+        }
+
+    if not online_lookup:
+        return None, {
+            "status": "not_mapped",
+            "online_lookup": False,
+            "message": "本地映射缺失，且本次未启用联网核验。",
+        }
+
+    result = verify_city_code_online(code)
+    if result.get("ok"):
+        name = result["city_name"]
+        city_map[code] = name
+        saved = save_city_map(city_map) if persist else False
+        result["status"] = "online_verified"
+        result["cached"] = saved
+        return name, result
+
+    return None, {
+        "status": "verification_failed",
+        "online_lookup": True,
+        "error": result.get("error"),
+        "source_url": result.get("source_url"),
+    }
 
 
 def parse_create_time(value: Any) -> str | None:
@@ -310,7 +462,13 @@ def normalize_city_code(value: Any) -> str | None:
     return text if CITY_CODE_PATTERN.match(text) else None
 
 
-def get_video_meta(input_text: str, city_map: dict[str, str] | None = None) -> dict[str, Any]:
+def get_video_meta(
+    input_text: str,
+    city_map: dict[str, str] | None = None,
+    *,
+    online_city_lookup: bool = True,
+    persist_city_cache: bool = True,
+) -> dict[str, Any]:
     aweme_id = extract_aweme_id(input_text)
     final_url = input_text
 
@@ -345,6 +503,12 @@ def get_video_meta(input_text: str, city_map: dict[str, str] | None = None) -> d
 
     city_code = normalize_city_code(detail.get("city"))
     city_map = city_map if city_map is not None else load_city_map()
+    city_name, city_resolution = resolve_city_name(
+        city_code,
+        city_map,
+        online_lookup=online_city_lookup,
+        persist=persist_city_cache,
+    )
     cover = None
     video = detail.get("video") or {}
     cover_info = video.get("cover") or {}
@@ -359,7 +523,8 @@ def get_video_meta(input_text: str, city_map: dict[str, str] | None = None) -> d
         "publish_time": parse_create_time(detail.get("create_time")),
         "create_time_raw": detail.get("create_time"),
         "city_code": city_code,
-        "city_name": city_map.get(city_code) if city_code else None,
+        "city_name": city_name,
+        "city_resolution": city_resolution,
         "ip_attribution": detail.get("ip_attribution"),
         "region": detail.get("region"),
         "title": detail.get("desc"),
@@ -371,7 +536,8 @@ def get_video_meta(input_text: str, city_map: dict[str, str] | None = None) -> d
         "source_url": input_text,
         "data_quality": {
             "publish_time_verified": bool(detail.get("create_time")),
-            "city_mapped": bool(city_code and city_map.get(city_code)),
+            "city_mapped": bool(city_name),
+            "city_verified_online": city_resolution.get("status") == "online_verified",
             "cover_available": bool(cover),
             "play_source_available": bool(play_sources.get("sources")),
         },
@@ -395,8 +561,17 @@ def render_card_html(meta: dict[str, Any]) -> str:
             .replace("'", "&#39;")
         )
 
+    city_display = meta.get("city_name")
+    if not city_display and meta.get("city_code"):
+        resolution = meta.get("city_resolution") or {}
+        if resolution.get("status") == "verification_failed":
+            city_display = f"{meta['city_code']}（官方核验失败）"
+        elif resolution.get("status") == "not_mapped":
+            city_display = f"{meta['city_code']}（未核验）"
+        else:
+            city_display = meta["city_code"]
     location = " / ".join(
-        part for part in [meta.get("city_name"), meta.get("ip_attribution")] if part
+        part for part in [city_display, meta.get("ip_attribution")] if part
     ) or "未返回"
     play = meta.get("play_sources") or {}
     recommended = play.get("recommended") or {}
@@ -416,7 +591,7 @@ def render_card_html(meta: dict[str, Any]) -> str:
         f'<img src=\"{esc(cover)}\" alt=\"抖音视频封面\" loading=\"lazy\" '
         'onerror=\"this.closest(\'.cover\').classList.add(\'cover-fallback\');this.remove()\">'
         if cover
-        else '<div class=\"cover-empty\">暂无封面</div>'
+        else '<div class="cover-empty">未获取到封面</div>'
     )
 
     return f"""<!doctype html>
@@ -486,6 +661,16 @@ def main() -> int:
     parser.add_argument("--html", action="store_true", help="输出可直接预览的 HTML 卡片")
     parser.add_argument("--html-output", help="将 HTML 写入指定文件；不指定则输出到 stdout")
     parser.add_argument("--city-map", help="自定义城市编码 JSON 映射文件")
+    parser.add_argument(
+        "--no-online-city-lookup",
+        action="store_true",
+        help="本地映射缺失时不联网核验，仅保留城市编码",
+    )
+    parser.add_argument(
+        "--no-cache-write",
+        action="store_true",
+        help="联网核验成功后不写回本地 city_codes.json",
+    )
     parser.add_argument("--doctor", action="store_true", help="检测 Python、网络、安装命令和技能运行环境")
     parser.add_argument("--check-play", action="store_true", help="对最新播放源执行 HEAD/Range GET 可访问性检测")
     parser.add_argument("--no-check-play", action="store_true", help="只返回播放源，不发起可访问性检测")
@@ -501,7 +686,12 @@ def main() -> int:
 
     city_map = load_city_map(Path(args.city_map)) if args.city_map else None
     try:
-        meta = get_video_meta(args.input, city_map=city_map)
+        meta = get_video_meta(
+            args.input,
+            city_map=city_map,
+            online_city_lookup=not args.no_online_city_lookup,
+            persist_city_cache=not args.no_cache_write,
+        )
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1

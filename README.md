@@ -9,7 +9,7 @@
 - 自动识别分享文本、短链、网页链接和 15–21 位视频 ID。
 - 输出结构化 JSON，也可输出 HTML 卡片。
 - 可提取最新播放源，并用 HEAD 或 Range GET 检测当前可访问性。
-- 内置常见城市映射；未覆盖的城市保留编码，不猜测名称。
+- 内置常见城市映射；本地缺失时自动查询民政部行政区划公开页面，核验成功后写回缓存，核验失败才保留编码并标记待核验。
 - 提供可选 HTTP API 和 OpenAPI 定义，供 ChatGPT Actions、远程 Agent 或 MCP 网关接入。
 - 适配豆包、元宝、Claude Code、Claude.ai、ChatGPT 及其他支持 Agent Skills、HTTP Actions、MCP 或代码执行的宿主。
 
@@ -45,6 +45,18 @@ python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --check-play
 python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --html --check-play
 ```
 
+城市编码默认自动联网核验并缓存。需要只使用本地映射时：
+
+```bash
+python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --no-online-city-lookup
+```
+
+联网核验但不写回缓存：
+
+```bash
+python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --no-cache-write
+```
+
 写入 HTML 文件：
 
 ```bash
@@ -64,7 +76,8 @@ python scripts\douyin_video_meta.py "https://v.douyin.com/xxxx/" --html --check-
 | `aweme_id` | 抖音视频 ID |
 | `publish_time` | 由 `create_time` 转换的北京时间 |
 | `city_code` | 平台返回的行政区划码 |
-| `city_name` | 根据本地映射得到的城市名 |
+| `city_name` | 本地映射或官方联网核验得到的城市名；失败时为 `null` |
+| `city_resolution` | 城市名来源、核验状态、失败原因和缓存结果 |
 | `ip_attribution` | 平台展示的 IP 属地，通常只到省级或国家/地区 |
 | `author` | 作者昵称 |
 | `cover_url` | 视频封面 URL |
@@ -127,7 +140,7 @@ python deploy/server.py
 curl -X POST http://127.0.0.1:8765/v1/video-meta \
   -H "Authorization: Bearer $DOUYIN_META_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"input":"https://v.douyin.com/xxxx/","check_play":true}'
+  -d '{"input":"https://v.douyin.com/xxxx/"}'
 ```
 
 生产环境应使用 HTTPS、强随机密钥、速率限制和日志脱敏。
