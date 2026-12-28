@@ -1,0 +1,110 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Douyin Video Metadata",
+    "description": "Parse public Douyin video metadata and render an HTML card. Only process user-provided public links or IDs.",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://replace-with-your-public-https-domain",
+      "description": "Replace with your deployed HTTPS API base URL"
+    }
+  ],
+  "paths": {
+    "/v1/video-meta": {
+      "post": {
+        "operationId": "getDouyinVideoMeta",
+        "summary": "获取抖音公开视频元数据",
+        "description": "输入抖音分享文本、短链、网页链接或视频 ID，返回发布时间、作者、封面、城市编码、IP 属地等字段。",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "string",
+                    "description": "抖音分享文本、短链、网页链接或视频 ID"
+                  }
+                },
+                "required": ["input"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "解析成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "data": { "type": "object" }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "链接、ID 或平台接口错误"
+          }
+        }
+      }
+    },
+    "/v1/video-card": {
+      "post": {
+        "operationId": "getDouyinVideoCardHtml",
+        "summary": "获取抖音视频信息卡 HTML",
+        "description": "返回包含封面、发布时间、发布地点和作者的可预览 HTML 卡片。",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": { "type": "string" }
+                },
+                "required": ["input"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "HTML 卡片",
+            "content": {
+              "text/html": {
+                "schema": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "使用 Bearer <DOUYIN_META_API_KEY>"
+      }
+    }
+  }
+}

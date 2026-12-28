@@ -1,63 +1,107 @@
 # douyin-video-meta
 
-解析抖音分享链接或视频 ID，获取公开作品的发布时间、城市行政区划码、IP 属地等元数据。
+解析抖音分享链接、短链或视频 ID，获取公开作品的封面、发布时间、城市编码、IP 属地、作者、标题和分享链接，并可生成直观的 HTML 信息卡。
 
-## 安装
+## 特性
 
-把整个目录复制到豆包技能根目录：
+- 仅使用 Python 标准库，Python 3.10+ 可直接运行，无需安装 `requests`。
+- 自动识别分享文本、短链、网页链接和 15–21 位视频 ID。
+- 输出结构化 JSON，也可输出 HTML 卡片。
+- 内置常见城市映射；未覆盖的城市保留编码，不猜测名称。
+- 提供可选 HTTP API 和 OpenAPI 定义，供 ChatGPT Actions、远程 Agent 或 MCP 网关接入。
+- 适配豆包、Claude Code、Claude.ai、元宝开放平台及其他支持 Agent Skills 的宿主。
+
+## 快速使用
+
+```bash
+python scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/"
+```
+
+生成 HTML 卡片：
+
+```bash
+python scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --html
+```
+
+写入 HTML 文件：
+
+```bash
+python scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --html --html-output card.html
+```
+
+Windows：
+
+```powershell
+python scripts\douyin_video_meta.py "https://v.douyin.com/xxxx/"
+```
+
+## 输出字段
+
+| 字段 | 含义 |
+|---|---|
+| `aweme_id` | 抖音视频 ID |
+| `publish_time` | 由 `create_time` 转换的北京时间 |
+| `city_code` | 平台返回的行政区划码 |
+| `city_name` | 根据本地映射得到的城市名 |
+| `ip_attribution` | 平台展示的 IP 属地，通常只到省级或国家/地区 |
+| `author` | 作者昵称 |
+| `cover_url` | 视频封面 URL |
+| `title` | 作品文案 |
+| `share_url` | 服务端返回的分享链接 |
+
+`city` 不等于真实 GPS 位置，`ip_attribution` 也不等于真实 IP 地址。
+
+## 安装到不同平台
+
+完整说明见 [`references/platform-install.md`](references/platform-install.md)。
+
+### 豆包
 
 ```text
 C:\Users\house\Doubao\skills\douyin-video-meta
 ```
 
-安装后目录结构应为：
+重启豆包或开启新会话后生效。
 
-```text
-douyin-video-meta/
-├── SKILL.md
-├── README.md
-├── douyin_video_meta.py
-└── city_codes.example.json
-```
-
-依赖：
+### Claude Code
 
 ```bash
-pip install requests
+cp -R douyin-video-meta ~/.claude/skills/
 ```
 
-## 使用
+### 元宝
+
+- 本地 Agent 环境：放入元宝当前支持的技能目录。
+- 元宝开放平台：上传 Skill 包；需要线上服务时配置 Connector/MCP，并按平台流程审核上架。
+
+### ChatGPT
+
+ChatGPT 普通对话不能直接读取本地 `SKILL.md`。部署 `deploy/server.py` 后，在 GPT Actions 中导入 `deploy/openapi.json`，并把服务器地址替换为公网 HTTPS 地址。
+
+## 可选 HTTP API
 
 ```bash
-python douyin_video_meta.py "https://v.douyin.com/DjjhmjE7mEc/"
-python douyin_video_meta.py 7722790030574026875
+export DOUYIN_META_API_KEY="替换为强随机密钥"
+python deploy/server.py
 ```
 
-输出示例：
+接口：
 
-```json
-{
-  "aweme_id": "7722790030574026875",
-  "publish_time": "2026-12-24 16:49:37",
-  "city_code": "450800",
-  "city_name": "贵港市",
-  "ip_attribution": "广西",
-  "region": "CN",
-  "title": "最后的最后 只不过是一场梦#选择失忆 #DJ阿智",
-  "author": "DJ阿智"
-}
+- `POST /v1/video-meta`：返回 JSON 元数据。
+- `POST /v1/video-card`：返回 HTML 卡片。
+- `GET /health`：健康检查。
+
+请求示例：
+
+```bash
+curl -X POST http://127.0.0.1:8765/v1/video-meta \
+  -H "Authorization: Bearer $DOUYIN_META_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"https://v.douyin.com/xxxx/"}'
 ```
 
-## 字段说明
-
-- `publish_time`：由 `aweme_detail.create_time` 转换的北京时间。
-- `city_code`：抖音返回的城市行政区划码。
-- `city_name`：根据本地映射表解析的城市名；未覆盖时为 `null`。
-- `ip_attribution`：平台展示的 IP 属地，通常只到省级或国家/地区。
-- `region`：国家或地区编码。
-
-`city` 不等于真实 GPS 位置，`ip_attribution` 也不等于真实 IP 地址。
+生产环境应使用 HTTPS、强随机密钥、速率限制和日志脱敏。
 
 ## 合规说明
 
-仅用于处理用户主动提供的公开视频链接或 ID。不要绕过登录、验证码、设备风控、访问控制或批量限制；不要采集 Cookie、Token、真实 IP、设备标识等敏感信息。
+仅处理用户主动提供的公开视频链接或 ID。不要绕过登录、验证码、设备风控、访问控制或批量限制；不要采集 Cookie、Token、真实 IP、设备标识等敏感信息。不得用于骚扰、人肉、诈骗、舆情攻击或其他违法用途。
