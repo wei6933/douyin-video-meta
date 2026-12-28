@@ -1,38 +1,60 @@
 # douyin-video-meta
 
-解析抖音分享链接、短链或视频 ID，获取公开作品的封面、发布时间、城市编码、IP 属地、作者、标题和分享链接，并可生成直观的 HTML 信息卡。
+解析抖音分享链接、短链或视频 ID，获取公开作品的封面、发布时间、城市编码、IP 属地、作者、标题、分享链接和平台当前返回的播放源，并可生成直观的 HTML 信息卡。
 
 ## 特性
 
 - 仅使用 Python 标准库，Python 3.10+ 可直接运行，无需安装 `requests`。
+- 首次运行自动检测 Python、包管理器、安装命令和网络能力；默认不静默安装系统软件。
 - 自动识别分享文本、短链、网页链接和 15–21 位视频 ID。
 - 输出结构化 JSON，也可输出 HTML 卡片。
+- 可提取最新播放源，并用 HEAD 或 Range GET 检测当前可访问性。
 - 内置常见城市映射；未覆盖的城市保留编码，不猜测名称。
 - 提供可选 HTTP API 和 OpenAPI 定义，供 ChatGPT Actions、远程 Agent 或 MCP 网关接入。
-- 适配豆包、Claude Code、Claude.ai、元宝开放平台及其他支持 Agent Skills 的宿主。
+- 适配豆包、元宝、Claude Code、Claude.ai、ChatGPT 及其他支持 Agent Skills、HTTP Actions、MCP 或代码执行的宿主。
 
 ## 快速使用
 
-```bash
-python scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/"
-```
-
-生成 HTML 卡片：
+首次安装或换设备后先自检：
 
 ```bash
-python scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --html
-```
-
-写入 HTML 文件：
-
-```bash
-python scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --html --html-output card.html
+python3 scripts/douyin_video_meta.py --doctor
 ```
 
 Windows：
 
 ```powershell
-python scripts\douyin_video_meta.py "https://v.douyin.com/xxxx/"
+python scripts\douyin_video_meta.py --doctor
+```
+
+解析元数据：
+
+```bash
+python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/"
+```
+
+解析并检测最新播放源：
+
+```bash
+python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --check-play
+```
+
+生成 HTML 卡片：
+
+```bash
+python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --html --check-play
+```
+
+写入 HTML 文件：
+
+```bash
+python3 scripts/douyin_video_meta.py "https://v.douyin.com/xxxx/" --html --check-play --html-output card.html
+```
+
+Windows：
+
+```powershell
+python scripts\douyin_video_meta.py "https://v.douyin.com/xxxx/" --html --check-play
 ```
 
 ## 输出字段
@@ -48,8 +70,9 @@ python scripts\douyin_video_meta.py "https://v.douyin.com/xxxx/"
 | `cover_url` | 视频封面 URL |
 | `title` | 作品文案 |
 | `share_url` | 服务端返回的分享链接 |
+| `play_sources` | 平台当前返回的播放地址、码率、尺寸、水印字段和可访问性检测结果 |
 
-`city` 不等于真实 GPS 位置，`ip_attribution` 也不等于真实 IP 地址。
+`city` 不等于真实 GPS 位置，`ip_attribution` 也不等于真实 IP 地址。播放地址是临时签名地址，可能过期；检测可播放不等于无水印、可下载或可二次分发。
 
 ## 安装到不同平台
 
@@ -78,6 +101,12 @@ cp -R douyin-video-meta ~/.claude/skills/
 
 ChatGPT 普通对话不能直接读取本地 `SKILL.md`。部署 `deploy/server.py` 后，在 GPT Actions 中导入 `deploy/openapi.json`，并把服务器地址替换为公网 HTTPS 地址。
 
+### 其他支持代码执行或 MCP 的平台
+
+- 有终端和文件系统：把目录放入该平台的技能目录，首次运行 `--doctor`。
+- 只有代码执行沙箱：粘贴脚本或上传 ZIP，在沙箱中运行；若沙箱无外网，改用 HTTP API。
+- 只有 MCP/HTTP 工具：把 `deploy/server.py` 暴露为 MCP 工具或 HTTP Action，并增加环境诊断、元数据、HTML 卡片、播放源检测四个工具入口。
+
 ## 可选 HTTP API
 
 ```bash
@@ -87,8 +116,9 @@ python deploy/server.py
 
 接口：
 
-- `POST /v1/video-meta`：返回 JSON 元数据。
-- `POST /v1/video-card`：返回 HTML 卡片。
+- `GET /v1/doctor`：返回运行环境诊断。
+- `POST /v1/video-meta`：返回 JSON 元数据；可传 `check_play: true`。
+- `POST /v1/video-card`：返回 HTML 卡片；可传 `check_play: true`。
 - `GET /health`：健康检查。
 
 请求示例：
@@ -97,7 +127,7 @@ python deploy/server.py
 curl -X POST http://127.0.0.1:8765/v1/video-meta \
   -H "Authorization: Bearer $DOUYIN_META_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"input":"https://v.douyin.com/xxxx/"}'
+  -d '{"input":"https://v.douyin.com/xxxx/","check_play":true}'
 ```
 
 生产环境应使用 HTTPS、强随机密钥、速率限制和日志脱敏。

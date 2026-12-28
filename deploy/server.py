@@ -25,7 +25,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from douyin_video_meta import get_video_meta, render_card_html  # noqa: E402
+from douyin_video_meta import (  # noqa: E402
+    check_play_url,
+    detect_environment,
+    get_video_meta,
+    render_card_html,
+)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -49,6 +54,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
             self._send_json(200, {"ok": True, "service": "douyin-video-meta"})
+            return
+        if self.path == "/v1/doctor":
+            env = detect_environment()
+            self._send_json(200 if env["python_ok"] else 503, {"ok": env["python_ok"], "data": env})
             return
         self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -75,6 +84,11 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             meta = get_video_meta(source)
+            if payload.get("check_play"):
+                recommended = (meta.get("play_sources") or {}).get("recommended") or {}
+                play_url = recommended.get("url")
+                if play_url:
+                    meta["play_sources"]["access_check"] = check_play_url(play_url)
         except Exception as exc:
             self._send_json(422, {"ok": False, "error": str(exc)})
             return
@@ -92,6 +106,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True, "data": meta})
 
     def log_message(self, fmt: str, *args: Any) -> None:
+        # Keep stdout concise for service logs.
         print(f"[douyin-meta] {fmt % args}", file=sys.stderr)
 
 

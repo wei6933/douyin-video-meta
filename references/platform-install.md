@@ -17,7 +17,19 @@ douyin-video-meta/
     └── platform-install.md
 ```
 
-脚本只使用 Python 标准库，Python 3.10+ 可直接运行。
+脚本只使用 Python 标准库，Python 3.10+ 可直接运行。安装完成后，所有平台都应先执行环境自检：
+
+```bash
+python3 scripts/douyin_video_meta.py --doctor
+```
+
+Windows PowerShell：
+
+```powershell
+python scripts\douyin_video_meta.py --doctor
+```
+
+自检会返回 Python 版本、可用解释器、包管理器、建议安装命令和网络要求。技能默认不自动安装系统软件；若缺少 Python，应把安装命令交给用户确认，并在有安装权限的终端执行。
 
 ## 豆包
 
@@ -31,7 +43,7 @@ git clone https://github.com/wei6933/douyin-video-meta.git "C:\Users\house\Douba
 
 如果仓库结构尚未调整为 `scripts/`、`assets/`、`deploy/`，可把当前优化版目录整体覆盖到上述路径。
 
-重启豆包或开启新会话后，发送抖音链接并要求“解析封面、发布时间、发布地点、作者并生成卡片”。
+重启豆包或开启新会话后，先让技能运行 `--doctor`，再发送抖音链接并要求“解析封面、发布时间、发布地点、作者、最新可播放地址并生成卡片”。若宿主支持聊天内 HTML 渲染，直接展示 HTML；若不支持，再使用图片、链接和紧凑文字卡片。
 
 ### 豆包开放平台 Plugin Skill
 
@@ -60,7 +72,7 @@ mkdir -p .claude/skills
 cp -R douyin-video-meta .claude/skills/
 ```
 
-Claude Code 启动时读取 `SKILL.md` 的 `name` 和 `description`，命中后执行脚本。
+Claude Code 启动时读取 `SKILL.md` 的 `name` 和 `description`，命中后先执行 `--doctor`，再通过 Bash 执行解析、播放检测和 HTML 渲染。
 
 ## Claude.ai
 
@@ -69,7 +81,9 @@ Claude Code 启动时读取 `SKILL.md` 的 `name` 和 `description`，命中后�
 注意：
 
 - Claude.ai、Claude Code、Claude API 的技能不会自动同步。
+- Claude.ai 网页端若没有本地终端，不能直接运行本机脚本；可接入已部署的 HTTP API、MCP 工具，或由用户在代码执行环境中粘贴脚本。
 - Claude API 沙箱可能无外网且不能临时安装依赖；需要远程解析时使用已部署的 HTTP API。
+- 若宿主允许代码执行，首次调用仍先运行 `--doctor`；缺少 Python 时只输出安装建议，不绕过权限。
 
 ## 元宝
 
@@ -82,6 +96,8 @@ Claude Code 启动时读取 `SKILL.md` 的 `name` 和 `description`，命中后�
 5. 调试、测试、提测并等待平台评测上架。
 
 普通元宝客户端的“技能”市场安装与开放平台开发者上架不是同一条路径。
+
+本地 Agent 环境首次调用时先运行 `--doctor`；若元宝云端对话没有本地终端，应通过 Connector、MCP 或已部署 HTTP API 提供能力。
 
 ## ChatGPT / GPTs
 
@@ -102,7 +118,7 @@ python deploy/server.py
 6. 在 GPT Instructions 中加入：
 
 ```text
-当用户发送抖音链接或视频 ID，并要求解析封面、发布时间、发布地点、作者或生成卡片时，调用 getDouyinVideoMeta。若用户要求网页卡片，调用 getDouyinVideoCardHtml。只使用用户主动提供的公开链接，不绕过登录、风控或访问限制。
+当用户发送抖音链接或视频 ID，并要求解析封面、发布时间、发布地点、作者、最新播放源或生成卡片时，先调用环境诊断，再调用 getDouyinVideoMeta；若用户要求网页卡片，调用 getDouyinVideoCardHtml。只使用用户主动提供的公开链接，不绕过登录、风控、水印或访问限制。播放地址仅表示检测时可访问，不承诺无水印或永久有效。
 ```
 
 如果不部署 API，可把 `SKILL.md` 和 `scripts/douyin_video_meta.py` 内容粘贴到支持代码执行的 GPT 环境中，但这属于手动指令接入，不是自动发现的本地技能。
@@ -129,13 +145,15 @@ python deploy/server.py
 ## 验证
 
 ```bash
-python scripts/douyin_video_meta.py "https://v.douyin.com/你的短链/"
-python scripts/douyin_video_meta.py "https://v.douyin.com/你的短链/" --html
+python scripts/douyin_video_meta.py --doctor
+python scripts/douyin_video_meta.py "https://v.douyin.com/你的短链/" --check-play
+python scripts/douyin_video_meta.py "https://v.douyin.com/你的短链/" --html --check-play
 ```
 
 预期：
 
-- JSON 模式返回 `ok: true`、`data`；
-- HTML 模式返回可预览卡片；
+- `--doctor` 返回 `python_ok`、解释器、包管理器和安装建议；
+- JSON 模式返回 `ok: true`、`data` 和 `play_sources`；
+- HTML 模式返回可预览卡片，并包含最新播放源；
 - 城市映射缺失时 `city_name` 为 `null`，不猜测；
-- 接口失败时返回明确错误，不伪造字段。
+- 接口失败或播放检测失败时返回明确错误，不伪造字段或链接。

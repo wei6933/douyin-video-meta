@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -69,36 +73,204 @@ def extract_aweme_id(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def http_request(url: str, timeout: int = 20, method: str = "GET", headers: dict[str, str] | None = None):
+    request_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json,text/html,*/*",
+    }
+    if headers:
+        request_headers.update(headers)
+    request = urllib.request.Request(url, headers=request_headers, method=method)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
 def http_get(url: str, timeout: int = 20) -> str:
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/json,text/html,*/*",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with http_request(url, timeout=timeout, method="GET") as response:
         charset = response.headers.get_content_charset() or "utf-8"
         return response.read().decode(charset, errors="replace")
 
 
 def resolve_short_url(url: str, timeout: int = 15) -> str:
     """Follow redirects for v.douyin.com short links without cookies."""
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT},
-        method="GET",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with http_request(url, timeout=timeout, method="GET") as response:
             return response.geturl()
     except urllib.error.HTTPError as exc:
+        # A redirect response may still expose Location even when the final
+        # page returns an error.
         location = exc.headers.get("Location") if exc.headers else None
         if location:
             return urllib.parse.urljoin(url, location)
         return url
     except (urllib.error.URLError, TimeoutError):
         return url
+
+
+def run_command(cmd: list[str], timeout: int = 30) -> dict[str, Any]:
+    """Run a read-only environment probe and return a compact result."""
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {
+            "command": cmd,
+            "ok": completed.returncode == 0,
+            "returncode": completed.returncode,
+            "stdout": completed.stdout.strip()[:1000],
+            "stderr": completed.stderr.strip()[:1000],
+        }
+    except FileNotFoundError:
+        return {"command": cmd, "ok": False, "returncode": None, "error": "command not found"}
+    except subprocess.TimeoutExpired:
+        return {"command": cmd, "ok": False, "returncode": None, "error": "timeout"}
+    except OSError as exc:
+        return {"command": cmd, "ok": False, "returncode": None, "error": str(exc)}
+
+
+def python_version_tuple() -> tuple[int, int, int] | None:
+    try:
+        return sys.version_info[:3]
+    except Exception:
+        return None
+
+
+def detect_environment() -> dict[str, Any]:
+    """Detect Python and common package managers without installing anything."""
+    version = python_version_tuple()
+    python_ok = bool(version and version >= (3, 10, 0))
+    candidates = ["python3", "python", "py"]
+    executables = {name: shutil.which(name) for name in candidates}
+    preferred = next((name for name in candidates if executables.get(name)), None)
+    managers = {}
+    for name in ["winget", "choco", "brew", "apt-get", "dnf", "yum", "pacman", "apk"]:
+        path = shutil.which(name)
+        if path:
+            managers[name] = path
+
+    install_commands: list[dict[str, str]] = []
+    if not python_ok:
+        system = platform.system().lower()
+        if system == "windows":
+            install_commands = [
+                {"manager": "winget", "command": "winget install --id Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements"},
+                {"manager": "choco", "command": "choco install python312 -y"},
+            ]
+        elif system == "darwin":
+            install_commands = [{"manager": "brew", "command": "brew install python@3.12"}]
+        elif system == "linux":
+            if "apt-get" in managers:
+                install_commands.append({"manager": "apt-get", "command": "sudo apt-get update && sudo apt-get install -y python3 python3-pip"})
+            elif "dnf" in managers:
+                install_commands.append({"manager": "dnf", "command": "sudo dnf install -y python3 python3-pip"})
+            elif "yum" in managers:
+                install_commands.append({"manager": "yum", "command": "sudo yum install -y python3 python3-pip"})
+            elif "pacman" in managers:
+                install_commands.append({"manager": "pacman", "command": "sudo pacman -S --needed python python-pip"})
+            elif "apk" in managers:
+                install_commands.append({"manager": "apk", "command": "sudo apk add python3 py3-pip"})
+
+    return {
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "python_executable": sys.executable,
+        "python_version": ".".join(str(x) for x in version) if version else None,
+        "python_ok": python_ok,
+        "python_candidates": executables,
+        "preferred_python": preferred,
+        "package_managers": managers,
+        "install_commands": install_commands,
+        "auto_install_allowed": False,
+        "auto_install_reason": "技能默认只做检测；安装系统级 Python 需用户明确授权，并由宿主在具备权限的终端执行。",
+        "required_packages": [],
+        "optional_packages": [],
+        "network_required_for_video_check": True,
+        "notes": [
+            "核心解析、卡片和播放源检测只使用 Python 标准库，不需要 pip 安装第三方包。",
+            "若宿主没有 Python，可按 install_commands 手动安装；安装后重新运行 --doctor。",
+            "ChatGPT、Claude.ai 等无本地执行环境的平台，应使用 HTTP API 或手动粘贴脚本。",
+        ],
+    }
+
+
+def check_play_url(url: str, timeout: int = 15) -> dict[str, Any]:
+    """Check a temporary playback URL with HEAD, falling back to a ranged GET."""
+    headers = {"Referer": "https://www.douyin.com/"}
+    try:
+        with http_request(url, timeout=timeout, method="HEAD", headers=headers) as response:
+            return {
+                "url": url,
+                "ok": 200 <= response.status < 400,
+                "status_code": response.status,
+                "content_type": response.headers.get("Content-Type"),
+                "content_length": response.headers.get("Content-Length"),
+                "method": "HEAD",
+                "checked_at": datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+    except urllib.error.HTTPError as exc:
+        head_error = f"HTTP {exc.code}"
+    except Exception as exc:  # noqa: BLE001 - network probe should remain non-fatal
+        head_error = f"{type(exc).__name__}: {exc}"
+
+    try:
+        ranged_headers = dict(headers)
+        ranged_headers["Range"] = "bytes=0-1023"
+        with http_request(url, timeout=timeout, method="GET", headers=ranged_headers) as response:
+            return {
+                "url": url,
+                "ok": 200 <= response.status < 400,
+                "status_code": response.status,
+                "content_type": response.headers.get("Content-Type"),
+                "content_length": response.headers.get("Content-Length"),
+                "method": "GET Range",
+                "head_error": head_error,
+                "checked_at": datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "url": url,
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "head_error": head_error,
+            "checked_at": datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+
+def extract_play_sources(detail: dict[str, Any]) -> dict[str, Any]:
+    """Extract public playback fields and preserve watermark metadata."""
+    video = detail.get("video") or {}
+    sources: list[dict[str, Any]] = []
+    for field, label in [
+        ("play_addr", "默认播放源"),
+        ("play_addr_h264", "H.264 播放源"),
+        ("play_addr_265", "H.265 播放源"),
+        ("play_addr_lowbr", "低码率播放源"),
+        ("download_addr", "平台下载地址"),
+    ]:
+        item = video.get(field) or {}
+        urls = item.get("url_list") or []
+        if not urls:
+            continue
+        sources.append({
+            "field": field,
+            "label": label,
+            "url": urls[0],
+            "all_urls": urls,
+            "width": item.get("width"),
+            "height": item.get("height"),
+            "data_size": item.get("data_size"),
+            "uri": item.get("uri"),
+            "watermark_hint": "download_addr 通常包含平台水印参数；播放源字段不等同于无水印承诺。" if field == "download_addr" else None,
+        })
+    return {
+        "has_watermark": video.get("has_watermark"),
+        "duration_ms": video.get("duration"),
+        "sources": sources,
+        "recommended": next((s for s in sources if s["field"] == "play_addr"), sources[0] if sources else None),
+    }
 
 
 def load_city_map(path: Path | None = None) -> dict[str, str]:
@@ -181,6 +353,7 @@ def get_video_meta(input_text: str, city_map: dict[str, str] | None = None) -> d
         cover = cover_urls[0]
 
     author = detail.get("author") or {}
+    play_sources = extract_play_sources(detail)
     return {
         "aweme_id": str(detail.get("aweme_id") or aweme_id),
         "publish_time": parse_create_time(detail.get("create_time")),
@@ -193,17 +366,20 @@ def get_video_meta(input_text: str, city_map: dict[str, str] | None = None) -> d
         "author": author.get("nickname"),
         "author_unique_id": author.get("unique_id"),
         "cover_url": cover,
+        "play_sources": play_sources,
         "share_url": detail.get("share_url") or final_url,
         "source_url": input_text,
         "data_quality": {
             "publish_time_verified": bool(detail.get("create_time")),
             "city_mapped": bool(city_code and city_map.get(city_code)),
             "cover_available": bool(cover),
+            "play_source_available": bool(play_sources.get("sources")),
         },
         "boundary_notes": [
             "city 是平台返回的行政区划编码，不等同于实时 GPS 位置。",
             "ip_attribution 是平台展示的 IP 属地，不等同于真实 IP 地址。",
             "发布时间由 create_time 按北京时间 UTC+8 转换。",
+            "play_sources 是平台当前返回的临时播放地址，可能过期、失效或受网络环境影响；不保证无水印，也不用于绕过水印、登录、签名或风控。",
         ],
     }
 
@@ -222,19 +398,32 @@ def render_card_html(meta: dict[str, Any]) -> str:
     location = " / ".join(
         part for part in [meta.get("city_name"), meta.get("ip_attribution")] if part
     ) or "未返回"
+    play = meta.get("play_sources") or {}
+    recommended = play.get("recommended") or {}
+    play_url = recommended.get("url") or ""
+    access = play.get("access_check") or {}
+    play_status = "可访问" if access.get("ok") else ("待检测" if not access else "不可访问")
+    play_block = ""
+    if play_url:
+        play_block = f"""
+      <div class=\"row play-row\"><div class=\"label\">播放源</div><div class=\"value\">
+        <a href=\"{esc(play_url)}\" target=\"_blank\" rel=\"noreferrer\">打开最新临时播放地址</a>
+        <div class=\"sub\">状态：{esc(play_status)}；{esc(recommended.get('width') or '未知')}×{esc(recommended.get('height') or '未知')}；字段：{esc(recommended.get('field') or '')}</div>
+        <div class=\"sub\">临时签名地址，可能过期；不保证无水印。</div>
+      </div></div>"""
     cover = meta.get("cover_url") or ""
     cover_block = (
-        f'<img src="{esc(cover)}" alt="抖音视频封面" loading="lazy" '
-        'onerror="this.closest(\'.cover\').classList.add(\'cover-fallback\');this.remove()">'
+        f'<img src=\"{esc(cover)}\" alt=\"抖音视频封面\" loading=\"lazy\" '
+        'onerror=\"this.closest(\'.cover\').classList.add(\'cover-fallback\');this.remove()\">'
         if cover
-        else '<div class="cover-empty">未获取到封面</div>'
+        else '<div class=\"cover-empty\">暂无封面</div>'
     )
 
     return f"""<!doctype html>
-<html lang="zh-CN">
+<html lang=\"zh-CN\">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">
 <title>抖音视频信息卡</title>
 <style>
 :root {{ color-scheme: light; font-family: -apple-system,BlinkMacSystemFont,\"Segoe UI\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif; }}
@@ -257,31 +446,33 @@ body {{ margin:0; min-height:100vh; display:grid; place-items:center; padding:24
 .label {{ color:#64748b; font-size:13px; }}
 .value {{ color:#0f172a; font-size:14px; font-weight:650; line-height:1.45; word-break:break-word; }}
 .note {{ margin:14px 2px 0; color:#94a3b8; font-size:12px; line-height:1.55; }}
-a {{ color:#2563eb; text-decoration:none; }}
+.sub {{ margin-top:5px; color:#64748b; font-size:12px; line-height:1.45; word-break:break-all; }}
+a {{ color:#2563eb; text-decoration:none; word-break:break-all; }}
 </style>
 </head>
 <body>
-<article class="card">
-  <div class="cover">
-    <div class="badge">DOUYIN META</div>
+<article class=\"card\">
+  <div class=\"cover\">
+    <div class=\"badge\">DOUYIN META</div>
     {cover_block}
-    <div class="title">{esc(meta.get('title') or '抖音视频')}</div>
+    <div class=\"title\">{esc(meta.get('title') or '抖音视频')}</div>
   </div>
-  <div class="body">
-    <div class="author">
-      <div class="avatar">{esc((meta.get('author') or '抖')[:1])}</div>
+  <div class=\"body\">
+    <div class=\"author\">
+      <div class=\"avatar\">{esc((meta.get('author') or '抖')[:1])}</div>
       <div>
-        <div class="author-name">{esc(meta.get('author') or '未知作者')}</div>
-        <div class="author-sub">抖音公开作品元数据</div>
+        <div class=\"author-name\">{esc(meta.get('author') or '未知作者')}</div>
+        <div class=\"author-sub\">抖音公开作品元数据</div>
       </div>
     </div>
-    <div class="grid">
-      <div class="row"><div class="label">发布时间</div><div class="value">{esc(meta.get('publish_time') or '未返回')}</div></div>
-      <div class="row"><div class="label">发布地点</div><div class="value">{esc(location)}</div></div>
-      <div class="row"><div class="label">城市编码</div><div class="value">{esc(meta.get('city_code') or '未返回')}</div></div>
-      <div class="row"><div class="label">视频 ID</div><div class="value">{esc(meta.get('aweme_id') or '')}</div></div>
+    <div class=\"grid\">
+      <div class=\"row\"><div class=\"label\">发布时间</div><div class=\"value\">{esc(meta.get('publish_time') or '未返回')}</div></div>
+      <div class=\"row\"><div class=\"label\">发布地点</div><div class=\"value\">{esc(location)}</div></div>
+      <div class=\"row\"><div class=\"label\">城市编码</div><div class=\"value\">{esc(meta.get('city_code') or '未返回')}</div></div>
+      <div class=\"row\"><div class=\"label\">视频 ID</div><div class=\"value\">{esc(meta.get('aweme_id') or '')}</div></div>
+      {play_block}
     </div>
-    <p class="note">城市编码与 IP 属地均不是实时定位或真实 IP；发布时间按北京时间转换。</p>
+    <p class=\"note\">城市编码与 IP 属地均不是实时定位或真实 IP；发布时间按北京时间转换。播放源仅用于公开作品的临时播放，不代表无水印下载或绕过平台限制。</p>
   </div>
 </article>
 </body>
@@ -291,11 +482,22 @@ a {{ color:#2563eb; text-decoration:none; }}
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="解析抖音公开视频元数据")
-    parser.add_argument("input", help="抖音分享文本、短链、网页链接或视频 ID")
+    parser.add_argument("input", nargs="?", help="抖音分享文本、短链、网页链接或视频 ID")
     parser.add_argument("--html", action="store_true", help="输出可直接预览的 HTML 卡片")
     parser.add_argument("--html-output", help="将 HTML 写入指定文件；不指定则输出到 stdout")
     parser.add_argument("--city-map", help="自定义城市编码 JSON 映射文件")
+    parser.add_argument("--doctor", action="store_true", help="检测 Python、网络、安装命令和技能运行环境")
+    parser.add_argument("--check-play", action="store_true", help="对最新播放源执行 HEAD/Range GET 可访问性检测")
+    parser.add_argument("--no-check-play", action="store_true", help="只返回播放源，不发起可访问性检测")
     args = parser.parse_args()
+
+    if args.doctor:
+        env = detect_environment()
+        print(json.dumps({"ok": env["python_ok"], "data": env}, ensure_ascii=False, indent=2))
+        return 0 if env["python_ok"] else 2
+
+    if not args.input:
+        parser.error("请提供抖音分享文本、短链、网页链接、视频 ID，或使用 --doctor 检测环境。")
 
     city_map = load_city_map(Path(args.city_map)) if args.city_map else None
     try:
@@ -303,6 +505,12 @@ def main() -> int:
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
+
+    if args.check_play and not args.no_check_play:
+        recommended = (meta.get("play_sources") or {}).get("recommended") or {}
+        url = recommended.get("url")
+        if url:
+            meta["play_sources"]["access_check"] = check_play_url(url)
 
     if args.html:
         html = render_card_html(meta)
